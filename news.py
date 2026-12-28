@@ -25,6 +25,45 @@ def clean(text, n=120):
 
 from urllib.parse import urljoin
 
+def fetch_rmrb_body(url):
+    try:
+        url = url.replace("http://", "https://")
+        soup = BeautifulSoup(fetch(url), "html.parser")
+        for t in soup(["script", "style", "noscript"]):
+            t.decompose()
+
+        box = soup.select_one("#ozoom, .article-content, .article, .content")
+        if not box:
+            ps = soup.find_all("p")
+            if ps:
+                from collections import Counter
+                box = Counter(p.parent for p in ps).most_common(1)[0][0]
+
+        if not box:
+            return ""
+
+        parts = []
+        for el in box.find_all(["p", "img"]):
+            if el.name == "p":
+                txt = el.get_text(" ", strip=True)
+                if txt:
+                    parts.append(f"<p>{html.escape(txt)}</p>")
+            else:
+                src = el.get("src") or el.get("data-src") or ""
+                if not src:
+                    continue
+                img_url = urljoin(url, src)
+                if img_url.startswith("http://"):
+                    img_url = "https://" + img_url[len("http://"):]
+                parts.append(
+                    f'<img src="{html.escape(img_url)}" '
+                    f'referrerpolicy="no-referrer" loading="lazy" alt="">'
+                )
+        return "".join(parts)
+    except Exception as e:
+        print("人民日报正文失败:", url, e)
+        return ""
+
 def crawl_rmrb(date_str):
     year, month, day = date_str.split("-")
     out = []
@@ -34,30 +73,30 @@ def crawl_rmrb(date_str):
         html_text = fetch(url)
         soup = BeautifulSoup(html_text, "html.parser")
 
-        print("人民日报页面标题:", soup.title.get_text(strip=True) if soup.title else "无标题")
-        links = soup.find_all(["a", "area"], href=True)
-        print("人民日报链接总数:", len(links))
-
-        for tag in links:
+        for tag in soup.find_all(["a", "area"], href=True):
             href = tag.get("href", "")
             title = (tag.get_text(strip=True)
                      or tag.get("title", "").strip()
                      or tag.get("alt", "").strip())
             if not title:
                 continue
-            if "content" in href or "node_" in href:
-                full_url = urljoin(url, href)
-                if full_url in seen:
-                    continue
-                seen.add(full_url)
-                out.append({
-                    "source": "人民日报",
-                    "title": title,
-                    "link": full_url,
-                    "summary": ""
-                })
+            if "content_" not in href and "/rmrb/pc/content/" not in href:
+                continue
+            full_url = urljoin(url, href)
+            if full_url in seen:
+                continue
+            seen.add(full_url)
+            body = fetch_rmrb_body(full_url)
+            out.append({
+                "source": "人民日报",
+                "title": title,
+                "link": full_url,
+                "summary": "",
+                "body": body,
+            })
 
-        print("人民日报抓取条数:", len(out))
+        ok = sum(1 for x in out if x["body"])
+        print("人民日报抓取条数:", len(out), "有正文:", ok)
     except Exception as e:
         print("人民日报失败:", e)
 
@@ -113,13 +152,23 @@ def crawl_rss():
 def build_html(items, date_str):
     cards = []
     for it in items:
-        summary = (f'<p class="sum">{html.escape(it["summary"])}</p>'
-                   if it.get("summary") else "")
-        cards.append(
-            f'<li><span class="src">{html.escape(it["source"])}</span>'
-            f'<a href="{html.escape(it["link"])}" target="_blank">'
-            f'{html.escape(it["title"])}</a>{summary}</li>'
-        )
+        if it["source"] == "人民日报" and it.get("body"):
+            cards.append(
+                f'<li class="rmrb"><details>'
+                f'<summary><span class="src">{html.escape(it["source"])}</span>'
+                f'{html.escape(it["title"])}</summary>'
+                f'<div class="body">{it["body"]}</div>'
+                f'</details></li>'
+            )
+        else:
+            summary = (f'<p class="sum">{html.escape(it["summary"])}</p>'
+                       if it.get("summary") else "")
+            cards.append(
+                f'<li><span class="src">{html.escape(it["source"])}</span>'
+                f'<a href="{html.escape(it["link"])}" target="_blank">'
+                f'{html.escape(it["title"])}</a>{summary}</li>'
+            )
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -138,6 +187,13 @@ def build_html(items, date_str):
           background: #c0392b; }}
   a {{ color: #1a5fb4; text-decoration: none; word-break: break-all; }}
   .sum {{ font-size: 0.85em; color: #555; margin: 6px 0 0; }}
+  details summary {{ cursor: pointer; font-weight: 600; color: #1a5fb4;
+                     line-height: 1.5; }}
+  details .body {{ margin-top: 10px; font-size: 0.95em; color: #333;
+                   line-height: 1.75; }}
+  details .body p {{ margin: 8px 0; }}
+  details .body img {{ max-width: 100%; height: auto; display: block;
+                       border-radius: 8px; margin: 10px 0; }}
 </style>
 </head>
 <body>
