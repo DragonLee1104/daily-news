@@ -189,30 +189,84 @@ def crawl_rmrb(date_str):
         print("前5个标题:", [x["title"] for x in out[:5]])
     return out
 
-def crawl_jfrb(date_str):
-    out = []
+def crawl_jfdaily(date_str):
+    paper = "解放日报"
+    navi_url = f"https://www.jfdaily.com/staticsg/data/journal/jfrb/{date_str}/navi.json"
     try:
-        data = json.loads(fetch(
-            f"https://www.jfdaily.com/staticsg/res/html/journal/index.html?code=jfrb&date=2026-12-28&page=01"))
-        pages = data.get("pages") or data.get("data", {}).get("pages") or []
-        for page in pages:
-            pno = page.get("pnumber") or page.get("pageNo")
-            for art in page.get("articleList") or page.get("articles") or []:
-                pid = art.get("id")
-                title = (art.get("title") or "").strip()
-                sub = (art.get("subtitle") or "").strip()
-                if not title:
-                    continue
-                out.append({
-                    "source": "解放日报",
-                    "title": f"{title}：{sub}" if sub else title,
-                    "link": f"https://www.shobserver.com/staticsg/data/journal/"
-                            f"{date_str}/{pno}/article/{pid}.json",
-                    "summary": "",
-                })
+        navi = fetch_json(navi_url)
     except Exception as e:
-        print("解放日报失败:", e)
-    return out[:20]
+        print(f"{paper} 版面目录失败:", e)
+        return []
+
+    if not navi or not navi.get("pages"):
+        print(f"{paper} {date_str} 版面目录为空（可能尚未出版）")
+        return []
+
+    tasks = []
+    seq = 0
+    for page in navi["pages"]:
+        pno = str(page.get("pnumber") or "01")
+        pname = clean_text(page.get("pname")) or f"{pno}版"
+        for art in page.get("articleList") or []:
+            aid = art.get("id")
+            if not aid:
+                continue
+            seq += 1
+            tasks.append({
+                "seq": seq,
+                "pno": pno,
+                "page": pname,
+                "id": aid,
+                "list_title": clean_text(art.get("title")) or clean_text(art.get("introtitle")),
+                "list_author": clean_text(art.get("author")),
+                "link": (
+                    f"https://www.jfdaily.com/staticsg/res/html/journal/detail.html"
+                    f"?code=jfrb&date={date_str}&page={pno}&id={aid}"
+                ),
+            })
+
+    print(f"{paper} 版面 {len(navi['pages'])} 个，待抓正文 {len(tasks)} 条")
+
+    def work(task):
+        detail = parse_jfdaily(task["id"], task["pno"], date_str)
+        title = (detail.get("title") or detail.get("标题")
+                 or task["list_title"])
+        subtitle = (detail.get("subtitle") or detail.get("副标题") or "")
+        author = (detail.get("author") or detail.get("作者")
+                  or task["list_author"])
+        body = (detail.get("body") or detail.get("正文") or "")
+
+        full_title = f"{title}：{subtitle}" if subtitle and subtitle not in title else title
+        return {
+            "source": paper,
+            "title": full_title or "（无标题）",
+            "link": task["link"],
+            "summary": "",
+            "body": body,
+            "author": author,
+            "subtitle": subtitle,
+            "page": task["page"],
+            "_seq": task["seq"],
+        }
+
+    out = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(work, t) for t in tasks]
+        for fut in as_completed(futures):
+            try:
+                out.append(fut.result())
+            except Exception as e:
+                print(f"{paper} 正文解析失败:", e)
+
+    # 按原版面顺序排序，而不是按标题
+    out.sort(key=lambda x: x["_seq"])
+    for x in out:
+        x.pop("_seq", None)
+
+    print(f"{paper} 最终条数:", len(out))
+    if out:
+        print(f"{paper} 前5个标题:", [x["title"] for x in out[:5]])
+    return out
 
 FEEDS = {
     "BBC": "https://feeds.bbci.co.uk/news/rss.xml",
@@ -238,21 +292,42 @@ def crawl_rss():
 def build_html(items, date_str):
     cards = []
     for it in items:
-        if it["source"] == "人民日报" and it.get("body"):
+        src = html.escape(it["source"])
+        title = html.escape(it["title"])
+
+        if it["source"] in ("人民日报", "解放日报"):
+            meta = []
+            if it.get("author"):
+                meta.append(html.escape(it["author"]))
+            if it.get("page"):
+                meta.append(html.escape(str(it["page"])))
+            meta_html = (
+                f'<div class="meta">{" · ".join(meta)}</div>' if meta else ""
+            )
+
+            body = it.get("body") or ""
+            if not body:
+                sub = it.get("subtitle") or ""
+                body = f'<p>{html.escape(sub) if sub else "（暂无正文，可点原文查看）"}</p>'
+
             cards.append(
-                f'<li class="rmrb"><details>'
-                f'<summary><span class="src">{html.escape(it["source"])}</span>'
-                f'{html.escape(it["title"])}</summary>'
-                f'<div class="body">{it["body"]}</div>'
+                f'<li class="expandable">'
+                f'<details>'
+                f'<summary><span class="src">{src}</span>'
+                f'<span class="ttl">{title}</span></summary>'
+                f'{meta_html}'
+                f'<div class="body">{body}</div>'
                 f'</details></li>'
             )
         else:
-            summary = (f'<p class="sum">{html.escape(it["summary"])}</p>'
-                       if it.get("summary") else "")
+            summary = (
+                f'<p class="sum">{html.escape(it["summary"])}</p>'
+                if it.get("summary") else ""
+            )
             cards.append(
-                f'<li><span class="src">{html.escape(it["source"])}</span>'
+                f'<li><span class="src">{src}</span>'
                 f'<a href="{html.escape(it["link"])}" target="_blank">'
-                f'{html.escape(it["title"])}</a>{summary}</li>'
+                f'{title}</a>{summary}</li>'
             )
 
     return f"""<!DOCTYPE html>
@@ -263,23 +338,33 @@ def build_html(items, date_str):
 <title>{date_str} 新闻汇总</title>
 <style>
   body {{ font-family: -apple-system, sans-serif; margin: 0;
-          padding: 16px; background: #f5f5f5; }}
-  h1 {{ font-size: 1.3em; color: #222; }}
-  ul {{ list-style: none; padding: 0; }}
+          padding: 16px; background: #f5f5f5; color: #222; }}
+  h1 {{ font-size: 1.3em; }}
+  ul {{ list-style: none; padding: 0; margin: 0; }}
   li {{ background: #fff; margin: 10px 0; padding: 14px;
         border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }}
   .src {{ display: inline-block; font-size: 0.75em; color: #fff;
           padding: 2px 7px; border-radius: 4px; margin-right: 6px;
-          background: #c0392b; }}
+          background: #c0392b; vertical-align: 2px; }}
   a {{ color: #1a5fb4; text-decoration: none; word-break: break-all; }}
   .sum {{ font-size: 0.85em; color: #555; margin: 6px 0 0; }}
-  details summary {{ cursor: pointer; font-weight: 600; color: #1a5fb4;
-                     line-height: 1.5; }}
-  details .body {{ margin-top: 10px; font-size: 0.95em; color: #333;
-                   line-height: 1.75; }}
-  details .body p {{ margin: 8px 0; }}
-  details .body img {{ max-width: 100%; height: auto; display: block;
-                       border-radius: 8px; margin: 10px 0; }}
+  details summary {{
+    cursor: pointer; list-style: none; display: flex;
+    align-items: flex-start; gap: 4px;
+  }}
+  details summary::-webkit-details-marker {{ display: none; }}
+  .ttl {{ font-weight: 600; color: #1a5fb4; line-height: 1.5; flex: 1; }}
+  details summary::after {{
+    content: '展开 ▾'; font-size: 0.75em; color: #888;
+    white-space: nowrap; margin-left: 6px; padding-top: 3px;
+  }}
+  details[open] summary::after {{ content: '收起 ▴'; }}
+  .meta {{ font-size: 0.8em; color: #888; margin: 8px 0 0; }}
+  .body {{ margin-top: 10px; font-size: 0.95em; color: #333;
+           line-height: 1.75; border-top: 1px solid #eee; padding-top: 10px; }}
+  .body p {{ margin: 8px 0; }}
+  .body img {{ max-width: 100%; height: auto; display: block;
+               border-radius: 8px; margin: 10px 0; }}
 </style>
 </head>
 <body>
@@ -311,8 +396,8 @@ def send_email(body_html, subject):
 def main():
     date_str = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
     items = []
-    # items += crawl_rmrb(date_str)
-    items += crawl_jfrb(date_str)
+    items += crawl_rmrb(date_str)
+    items += crawl_jfdaily(date_str)
     items += crawl_rss()
     if not items:
         print("没有抓到内容")
