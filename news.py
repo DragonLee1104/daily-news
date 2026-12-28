@@ -24,7 +24,7 @@ def clean(text, n=120):
     return text[:n] + ("…" if len(text) > n else "")
 
 def crawl_rmrb(date_str):
-    y, m, d = date_str.split("-")
+    year, month, day = date_str.split("-")
     out = []
     try:
         url = f"http://paper.people.com.cn/rmrb/pc/layout/{year}{month}/{day}/node_01.html"
