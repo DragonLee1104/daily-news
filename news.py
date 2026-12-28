@@ -311,7 +311,7 @@ def send_email(body_html, subject):
 def main():
     date_str = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
     items = []
-    items += crawl_rmrb(date_str)
+    # items += crawl_rmrb(date_str)
     items += crawl_jfrb(date_str)
     items += crawl_rss()
     if not items:
