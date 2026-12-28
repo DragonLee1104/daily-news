@@ -191,7 +191,6 @@ def crawl_rmrb(date_str):
 
 def crawl_jfrb(date_str):
     out = []
-    return []
     try:
         data = json.loads(fetch(
             f"https://www.jfdaily.com/staticsg/res/html/journal/index.html?code=jfrb&date=2026-12-28&page=01"))
