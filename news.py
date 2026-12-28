@@ -23,23 +23,44 @@ def clean(text, n=120):
     text = html.unescape(text).strip()
     return text[:n] + ("…" if len(text) > n else "")
 
+from urllib.parse import urljoin
+
 def crawl_rmrb(date_str):
     year, month, day = date_str.split("-")
     out = []
+    seen = set()
     try:
         url = f"http://paper.people.com.cn/rmrb/pc/layout/{year}{month}/{day}/node_01.html"
-        soup = BeautifulSoup(fetch(url), "html.parser")
-        for a in soup.select("a[href*='/rmrb/pc/content/']"):
-            title = a.get_text(strip=True)
-            href = a["href"]
+        html_text = fetch(url)
+        soup = BeautifulSoup(html_text, "html.parser")
+
+        print("人民日报页面标题:", soup.title.get_text(strip=True) if soup.title else "无标题")
+        links = soup.find_all(["a", "area"], href=True)
+        print("人民日报链接总数:", len(links))
+
+        for tag in links:
+            href = tag.get("href", "")
+            title = (tag.get_text(strip=True)
+                     or tag.get("title", "").strip()
+                     or tag.get("alt", "").strip())
             if not title:
                 continue
-            if href.startswith("/"):
-                href = "http://paper.people.com.cn" + href
-            out.append({"source": "人民日报", "title": title,
-                        "link": href, "summary": ""})
+            if "content" in href or "node_" in href:
+                full_url = urljoin(url, href)
+                if full_url in seen:
+                    continue
+                seen.add(full_url)
+                out.append({
+                    "source": "人民日报",
+                    "title": title,
+                    "link": full_url,
+                    "summary": ""
+                })
+
+        print("人民日报抓取条数:", len(out))
     except Exception as e:
         print("人民日报失败:", e)
+
     return out[:20]
 
 def crawl_jfrb(date_str):
