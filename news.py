@@ -27,7 +27,7 @@ def crawl_rmrb(date_str):
     y, m, d = date_str.split("-")
     out = []
     try:
-        url = f"http://paper.people.com.cn/rmrb/pc/layout/{y}-{m}/{d}/node_01.html"
+        url = f"http://paper.people.com.cn/rmrb/pc/layout/{year}-{month}/{day}/node_01.html"
         soup = BeautifulSoup(fetch(url), "html.parser")
         for a in soup.select("a[href*='/rmrb/pc/content/']"):
             title = a.get_text(strip=True)
@@ -46,7 +46,7 @@ def crawl_jfrb(date_str):
     out = []
     try:
         data = json.loads(fetch(
-            f"https://www.shobserver.com/staticsg/data/journal/{date_str}/navi.json"))
+            f"https://www.jfdaily.com/staticsg/res/html/journal/index.html?code=jfrb&date=2026-12-28&page=01"))
         pages = data.get("pages") or data.get("data", {}).get("pages") or []
         for page in pages:
             pno = page.get("pnumber") or page.get("pageNo")
