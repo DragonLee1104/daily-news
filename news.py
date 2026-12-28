@@ -16,6 +16,7 @@ import feedparser
 import requests
 from bs4 import BeautifulSoup
 import feedparser
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -189,6 +190,80 @@ def crawl_rmrb(date_str):
         print("前5个标题:", [x["title"] for x in out[:5]])
     return out
 
+JFRB_HEADERS = {
+    **HEADERS,
+    "Referer": "https://www.jfdaily.com/staticsg/res/html/journal/",
+    "Accept": "application/json, text/plain, */*",
+}
+
+
+def fetch_json(url, referer=None, timeout=20):
+    headers = dict(JFRB_HEADERS)
+    if referer:
+        headers["Referer"] = referer
+    r = requests.get(url, headers=headers, timeout=timeout)
+    r.raise_for_status()
+    text = r.text.strip()
+    if not text:
+        return None
+    return json.loads(text)
+
+
+def clean_text(text):
+    if not text:
+        return ""
+    return re.sub(
+        r"\s+", " ",
+        html.unescape(re.sub(r"<[^>]+>", "", str(text)))
+    ).strip()
+
+
+def content_html_to_safe(raw_html, base_url="https://www.jfdaily.com/"):
+    if not raw_html:
+        return ""
+    soup = BeautifulSoup(raw_html, "html.parser")
+    for t in soup(["script", "style", "noscript"]):
+        t.decompose()
+
+    parts = []
+    for el in soup.find_all(["p", "img"]):
+        if el.name == "p":
+            txt = el.get_text(" ", strip=True)
+            if txt:
+                parts.append(f"<p>{html.escape(txt)}</p>")
+        else:
+            src = (el.get("src") or el.get("data-src")
+                   or el.get("data-original") or "")
+            if not src or src.startswith("data:"):
+                continue
+            img_url = urljoin(base_url, src)
+            if img_url.startswith("http://"):
+                img_url = "https://" + img_url[len("http://"):]
+            parts.append(
+                f'<img src="{html.escape(img_url)}" '
+                f'referrerpolicy="no-referrer" loading="lazy" alt="">'
+            )
+    return "".join(parts)
+
+
+def parse_jfdaily(article_id, page_no, date_str):
+    url = (
+        f"https://www.jfdaily.com/staticsg/data/journal/jfrb/{date_str}/"
+        f"{page_no}/article/{article_id}.json"
+    )
+    data = fetch_json(url) or {}
+    art = data.get("article") or {}
+    title = clean_text(art.get("title")) or clean_text(art.get("introtitle"))
+    subtitle = clean_text(art.get("subtitle"))
+    author = clean_text(art.get("author"))
+    body = content_html_to_safe(art.get("content"))
+    return {
+        "title": title,
+        "subtitle": subtitle,
+        "author": author,
+        "body": body,
+    }
+
 def crawl_jfdaily(date_str):
     paper = "解放日报"
     navi_url = f"https://www.jfdaily.com/staticsg/data/journal/jfrb/{date_str}/navi.json"
@@ -217,7 +292,10 @@ def crawl_jfdaily(date_str):
                 "pno": pno,
                 "page": pname,
                 "id": aid,
-                "list_title": clean_text(art.get("title")) or clean_text(art.get("introtitle")),
+                "list_title": (
+                    clean_text(art.get("title"))
+                    or clean_text(art.get("introtitle"))
+                ),
                 "list_author": clean_text(art.get("author")),
                 "link": (
                     f"https://www.jfdaily.com/staticsg/res/html/journal/detail.html"
@@ -229,14 +307,15 @@ def crawl_jfdaily(date_str):
 
     def work(task):
         detail = parse_jfdaily(task["id"], task["pno"], date_str)
-        title = (detail.get("title") or detail.get("标题")
-                 or task["list_title"])
-        subtitle = (detail.get("subtitle") or detail.get("副标题") or "")
-        author = (detail.get("author") or detail.get("作者")
-                  or task["list_author"])
-        body = (detail.get("body") or detail.get("正文") or "")
+        title = detail.get("title") or task["list_title"]
+        subtitle = detail.get("subtitle") or ""
+        author = detail.get("author") or task["list_author"]
+        body = detail.get("body") or ""
 
-        full_title = f"{title}：{subtitle}" if subtitle and subtitle not in title else title
+        full_title = title
+        if subtitle and subtitle not in title:
+            full_title = f"{title}：{subtitle}"
+
         return {
             "source": paper,
             "title": full_title or "（无标题）",
@@ -258,7 +337,6 @@ def crawl_jfdaily(date_str):
             except Exception as e:
                 print(f"{paper} 正文解析失败:", e)
 
-    # 按原版面顺序排序，而不是按标题
     out.sort(key=lambda x: x["_seq"])
     for x in out:
         x.pop("_seq", None)
