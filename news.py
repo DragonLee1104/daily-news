@@ -24,47 +24,54 @@ def clean(text, n=120):
     return text[:n] + ("…" if len(text) > n else "")
 
 from urllib.parse import urljoin
+def get_rmrb_nodes(base_dir):
+    """动态探测人民日报当天有哪些版面"""
+    first_url = f"{base_dir}/node_01.html"
+    node_nums = set()
 
-def fetch_rmrb_body(url):
     try:
-        url = url.replace("http://", "https://")
-        soup = BeautifulSoup(fetch(url), "html.parser")
-        for t in soup(["script", "style", "noscript"]):
-            t.decompose()
+        soup = BeautifulSoup(fetch(first_url), "html.parser")
 
-        box = soup.select_one("#ozoom, .article-content, .article, .content")
-        if not box:
-            ps = soup.find_all("p")
-            if ps:
-                from collections import Counter
-                box = Counter(p.parent for p in ps).most_common(1)[0][0]
+        # 从链接里提取 node_XX.html
+        for a in soup.find_all("a", href=True):
+            m = re.search(r"node_(\d+)\.html", a["href"])
+            if m:
+                node_nums.add(int(m.group(1)))
 
-        if not box:
-            return ""
+        # 再从“第XX版”文字兜底提取
+        text = soup.get_text(" ", strip=True)
+        for m in re.findall(r"第\s*(\d+)\s*版", text):
+            node_nums.add(int(m))
 
-        parts = []
-        for el in box.find_all(["p", "img"]):
-            if el.name == "p":
-                txt = el.get_text(" ", strip=True)
-                if txt:
-                    parts.append(f"<p>{html.escape(txt)}</p>")
-            else:
-                src = el.get("src") or el.get("data-src") or ""
-                if not src:
-                    continue
-                img_url = urljoin(url, src)
-                if img_url.startswith("http://"):
-                    img_url = "https://" + img_url[len("http://"):]
-                parts.append(
-                    f'<img src="{html.escape(img_url)}" '
-                    f'referrerpolicy="no-referrer" loading="lazy" alt="">'
-                )
-        return "".join(parts)
     except Exception as e:
-        print("人民日报正文失败:", url, e)
-        return ""
+        print("人民日报版面列表获取失败:", e)
+
+    if not node_nums:
+        node_nums = {1}
+
+    max_node = max(node_nums)
+    print("人民日报导航最大版号:", max_node)
+
+    # 按 1..max_node 探测实际存在的版面
+    valid = []
+    for n in range(1, max_node + 1):
+        url = f"{base_dir}/node_{n:02d}.html"
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=15)
+            if r.status_code == 200:
+                valid.append(n)
+            else:
+                print(f"第 {n} 版不存在，状态码:", r.status_code)
+        except Exception as e:
+            print(f"第 {n} 版探测失败:", e)
+        time.sleep(0.1)
+
+    print("人民日报检测到版面数:", len(valid), valid)
+    return valid
+
 
 def fetch_rmrb_article(url):
+    """进入文章页，取真实标题 + 正文 + 图片"""
     try:
         url = url.replace("http://", "https://")
         soup = BeautifulSoup(fetch(url), "html.parser")
@@ -72,14 +79,20 @@ def fetch_rmrb_article(url):
             t.decompose()
 
         title = ""
-        h1 = soup.select_one("#articleTitle, .article-title, .article h1, h1")
-        if h1:
-            title = h1.get_text(" ", strip=True)
+        for sel in ["#articleTitle", ".article-title", ".article h1",
+                    "h1.title", "h1"]:
+            el = soup.select_one(sel)
+            if el:
+                title = el.get_text(" ", strip=True)
+                if title:
+                    break
+
         if not title and soup.title:
             raw = soup.title.get_text(" ", strip=True)
             title = re.split(r"\s*[-—|]{1,2}\s*", raw)[0].strip()
-        if not title:
-            title = "（无标题）"
+
+        if not title or title in ("人民日报", "人民网"):
+            return "", ""
 
         box = soup.select_one("#ozoom, .article-content, .article, .content")
         parts = []
@@ -100,37 +113,26 @@ def fetch_rmrb_article(url):
                         f'<img src="{html.escape(img_url)}" '
                         f'referrerpolicy="no-referrer" loading="lazy" alt="">'
                     )
-        return title, "".join(parts)
+
+        body = "".join(parts)
+        return title, body
+
     except Exception as e:
         print("人民日报正文失败:", url, e)
         return "", ""
 
 
 def crawl_rmrb(date_str):
+    """抓取人民日报当天全部版面文章"""
     year, month, day = date_str.split("-")
     base_dir = f"http://paper.people.com.cn/rmrb/pc/layout/{year}{month}/{day}"
-    first_url = f"{base_dir}/node_01.html"
 
-    node_nums = set()
-    try:
-        soup1 = BeautifulSoup(fetch(first_url), "html.parser")
-        for a in soup1.find_all("a", href=True):
-            m = re.search(r"node_(\d+)\.html", a["href"])
-            if m:
-                node_nums.add(int(m.group(1)))
-    except Exception as e:
-        print("人民日报目录失败:", e)
-
-    if not node_nums:
-        node_nums = {1}
-    node_nums = sorted(node_nums)
-    print("人民日报版面:", node_nums)
+    node_nums = get_rmrb_nodes(base_dir)
 
     links = []
     seen = set()
 
-    # 只抓前 8 个版面，避免请求过多
-    for n in node_nums[:8]:
+    for n in node_nums:
         node_url = f"{base_dir}/node_{n:02d}.html"
         try:
             soup = BeautifulSoup(fetch(node_url), "html.parser")
@@ -146,23 +148,22 @@ def crawl_rmrb(date_str):
             if not href.endswith(".html"):
                 continue
 
-            raw_txt = a.get_text(" ", strip=True)
-            raw_title = (a.get("title") or "").strip()
-            if not raw_txt and not raw_title:
-                continue
-
             full_url = urljoin(node_url, href)
             if full_url in seen:
                 continue
             seen.add(full_url)
             links.append(full_url)
             cnt += 1
-        print(f"人民日报第 {n} 版文章链接:", cnt)
+
+        print(f"第 {n} 版链接:", cnt)
+        time.sleep(0.2)
+
+    print("人民日报总链接:", len(links))
 
     out = []
     for full_url in links:
         title, body = fetch_rmrb_article(full_url)
-        if not body:
+        if not title or not body:
             continue
         out.append({
             "source": "人民日报",
@@ -171,12 +172,11 @@ def crawl_rmrb(date_str):
             "summary": "",
             "body": body,
         })
-        if len(out) >= 25:
-            break
+        time.sleep(0.2)
 
     print("人民日报最终条数:", len(out))
     if out:
-        print("人民日报前几条标题:", [x["title"] for x in out[:5]])
+        print("前5个标题:", [x["title"] for x in out[:5]])
     return out
 
 def crawl_jfrb(date_str):
