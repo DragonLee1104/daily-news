@@ -287,17 +287,8 @@ def content_html_to_safe(raw_html, extra_fields=None, base_url="https://www.jfda
     ):
         raw_html = html.unescape(raw_html)
 
-    soup = BeautifulSoup(raw_html, "html.parser")
-    for t in soup(["script", "style", "noscript"]):
-        t.decompose()
-
-    # 把 <br> 换成换行符，后面按行拆成段落
-    for br in soup.find_all("br"):
-        br.replace_with("\n")
-
     parts = []
     seen_imgs = set()
-    seen_text = set()
 
     def add_img(src):
         u = _normalize_img_url(src, base_url)
@@ -309,75 +300,65 @@ def content_html_to_safe(raw_html, extra_fields=None, base_url="https://www.jfda
             f'referrerpolicy="no-referrer" loading="lazy" alt="">'
         )
 
-    def add_text(text):
-        text = (text or "").strip()
-        if not text:
-            return
+    soup = BeautifulSoup(raw_html, "html.parser")
+    for t in soup(["script", "style", "noscript"]):
+        t.decompose()
 
-        # 单独一行就是图片地址
-        if IMG_URL_RE.fullmatch(text):
-            add_img(text)
-            return
+    # <br> 换行
+    for br in soup.find_all("br"):
+        br.replace_with("\n")
 
-        # Markdown 图片
-        cleaned = re.sub(
-            r"!\[[^\]]*\]\(([^)]+)\)",
-            lambda m: (add_img(m.group(1)) or ""),
-            text,
-        )
-
-        # 文本里夹带的裸图片 URL
-        for m in IMG_URL_RE.findall(cleaned):
-            add_img(m)
-        cleaned = IMG_URL_RE.sub("", cleaned).strip()
-
-        if cleaned and cleaned not in seen_text:
-            seen_text.add(cleaned)
-            parts.append(f"<p>{html.escape(cleaned)}</p>")
-
-    def walk(node):
-        if isinstance(node, NavigableString):
-            s = str(node)
-            if not s.strip():
-                return
-            for line in re.split(r"\n+", s):
-                add_text(line)
-            return
-
-        if not isinstance(node, Tag):
-            return
-
-        if node.name in ("script", "style", "noscript"):
-            return
-
-        if node.name == "img":
-            for attr in (
-                "src", "data-src", "data-original", "data-url",
-                "data-lazy-src", "original", "data-echo",
-            ):
-                val = node.get(attr)
-                if isinstance(val, str) and val.strip() and not val.strip().startswith("data:"):
-                    add_img(val)
-                    break
-            srcset = node.get("srcset") or node.get("data-srcset") or ""
+    # <img> 替换成占位符，后面按顺序还原
+    img_placeholders = {}
+    for idx, img in enumerate(soup.find_all("img")):
+        src = ""
+        for attr in (
+            "src", "data-src", "data-original", "data-url",
+            "data-lazy-src", "original", "data-echo",
+        ):
+            val = img.get(attr)
+            if isinstance(val, str) and val.strip() and not val.strip().startswith("data:"):
+                src = val
+                break
+        if not src:
+            srcset = img.get("srcset") or img.get("data-srcset") or ""
             if srcset:
-                first = srcset.split(",")[0].strip().split(" ")[0]
-                add_img(first)
-            return
+                src = srcset.split(",")[0].strip().split(" ")[0]
+        ph = f"__IMG_PH_{idx}__"
+        img_placeholders[ph] = src
+        img.replace_with(ph)
 
-        if node.name == "source":
-            srcset = node.get("srcset") or node.get("data-srcset") or ""
-            if srcset:
-                first = srcset.split(",")[0].strip().split(" ")[0]
-                add_img(first)
-            return
+    # 提取纯文本并按行切
+    raw_text = soup.get_text("\n")
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
 
-        for child in node.children:
-            walk(child)
+    for line in lines:
+        tokens = re.split(r"(__IMG_PH_\d+__)", line)
+        for tok in tokens:
+            tok = tok.strip()
+            if not tok:
+                continue
 
-    walk(soup)
+            if tok in img_placeholders:
+                add_img(img_placeholders[tok])
+                continue
 
-    # 额外字段里的图片兜底追加，自动去重
+            # Markdown 图片
+            def repl_md(m):
+                add_img(m.group(1))
+                return ""
+
+            tok = re.sub(r"!\[[^\]]*\]\(([^)]+)\)", repl_md, tok)
+
+            # 裸图片 URL
+            for u in IMG_URL_RE.findall(tok):
+                add_img(u)
+            tok = IMG_URL_RE.sub("", tok).strip()
+
+            if tok:
+                parts.append(f"<p>{html.escape(tok)}</p>")
+
+    # extra_fields 里的图片兜底追加
     if extra_fields:
         extra_urls = []
         _collect_urls_from_value(extra_fields, extra_urls)
@@ -385,7 +366,6 @@ def content_html_to_safe(raw_html, extra_fields=None, base_url="https://www.jfda
             add_img(u)
 
     return "".join(parts)
-
 
 def parse_jfdaily(article_id, page_no, date_str):
     pnos = [str(page_no)]
@@ -597,10 +577,9 @@ def build_html(items, date_str):
             meta_html = (
                 f'<div class="meta">{" · ".join(meta)}</div>' if meta else ""
             )
-            body = it.get("body") or it.get("正文") or it.get("content") or ""
+            body = it.get("body") or it.get("正文") or ""
             if not body:
-                sub = it.get("subtitle") or ""
-                body = f'<p>{html.escape(sub) if sub else "（暂无正文，可点原文查看）"}</p>'
+                body = "<p>（暂未抓到正文，可稍后重试）</p>"
 
             cards.append(
                 f'<li class="expandable">'
