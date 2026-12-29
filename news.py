@@ -218,16 +218,70 @@ def clean_text(text):
     ).strip()
 
 
-def content_html_to_safe(raw_html, base_url="https://www.jfdaily.com/"):
-    if not raw_html:
+IMG_URL_RE = re.compile(
+    r"https?://[^\s\"'<>]+?\.(?:jpg|jpeg|png|gif|webp)(?:\?[^\s\"'<>]*)?",
+    re.I,
+)
+
+
+def _normalize_img_url(src, base_url="https://www.jfdaily.com/"):
+    if not src or not isinstance(src, str):
         return ""
+    src = src.strip().strip('"').strip("'")
+    if not src or src.startswith("data:"):
+        return ""
+    img_url = urljoin(base_url, src)
+    if img_url.startswith("http://"):
+        img_url = "https://" + img_url[len("http://"):]
+    if not img_url.startswith("http"):
+        return ""
+    return img_url
+
+
+def _collect_urls_from_value(val, out):
+    """递归收集 dict/list/str 里的图片 URL"""
+    if val is None:
+        return
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return
+        if s.startswith("http") or s.startswith("//") or s.startswith("/"):
+            u = _normalize_img_url(s)
+            if u:
+                out.append(u)
+        for m in IMG_URL_RE.findall(s):
+            u = _normalize_img_url(m)
+            if u:
+                out.append(u)
+        return
+    if isinstance(val, dict):
+        for k, v in val.items():
+            if isinstance(v, str):
+                u = _normalize_img_url(v)
+                if u and (
+                    "img" in str(k).lower()
+                    or "pic" in str(k).lower()
+                    or "url" in str(k).lower()
+                    or "src" in str(k).lower()
+                ):
+                    out.append(u)
+            _collect_urls_from_value(v, out)
+        return
+    if isinstance(val, list):
+        for item in val:
+            _collect_urls_from_value(item, out)
+
+
+def content_html_to_safe(raw_html, extra_fields=None, base_url="https://www.jfdaily.com/"):
+    if not raw_html:
+        raw_html = ""
     if isinstance(raw_html, (dict, list)):
         raw_html = json.dumps(raw_html, ensure_ascii=False)
-    if not isinstance(raw_html, str):
-        raw_html = str(raw_html)
+    raw_html = str(raw_html)
 
-    # 处理被转义成 &lt;img 的 HTML
-    if "&lt;" in raw_html and ("&lt;img" in raw_html or "&lt;p" in raw_html or "&lt;div" in raw_html):
+    # 还原被转义的 HTML
+    if "&lt;" in raw_html and ("&lt;img" in raw_html.lower() or "&lt;p" in raw_html.lower() or "&lt;div" in raw_html.lower()):
         raw_html = html.unescape(raw_html)
 
     soup = BeautifulSoup(raw_html, "html.parser")
@@ -235,40 +289,69 @@ def content_html_to_safe(raw_html, base_url="https://www.jfdaily.com/"):
         t.decompose()
 
     parts = []
-    for el in soup.find_all(["p", "img"]):
+    seen_imgs = set()
+
+    def add_img(src):
+        u = _normalize_img_url(src, base_url)
+        if not u or u in seen_imgs:
+            return
+        seen_imgs.add(u)
+        parts.append(
+            f'<img src="{html.escape(u)}" '
+            f'referrerpolicy="no-referrer" loading="lazy" alt="">'
+        )
+
+    # 1) 处理正文 HTML 里的 p / img / source / figure
+    for el in soup.find_all(["p", "img", "source", "div"]):
         if el.name == "p":
             txt = el.get_text(" ", strip=True)
             if txt:
-                parts.append(f"<p>{html.escape(txt)}</p>")
-        else:
-            # 按优先级找第一个非 data: 的图片地址
-            src = ""
+                # 文本里如果直接是图片 URL，也转成 img
+                if IMG_URL_RE.fullmatch(txt):
+                    add_img(txt)
+                else:
+                    parts.append(f"<p>{html.escape(txt)}</p>")
+        elif el.name == "img":
             for attr in (
                 "src", "data-src", "data-original", "data-url",
                 "data-lazy-src", "original", "data-echo",
             ):
                 val = el.get(attr)
-                if isinstance(val, str):
-                    val = val.strip()
-                    if val and not val.startswith("data:"):
-                        src = val
-                        break
+                if isinstance(val, str) and val.strip() and not val.strip().startswith("data:"):
+                    add_img(val)
+                    break
+            srcset = el.get("srcset") or el.get("data-srcset") or ""
+            if srcset:
+                first = srcset.split(",")[0].strip().split(" ")[0]
+                add_img(first)
+        elif el.name == "source":
+            srcset = el.get("srcset") or el.get("data-srcset") or ""
+            if srcset:
+                first = srcset.split(",")[0].strip().split(" ")[0]
+                add_img(first)
+        else:
+            style = el.get("style") or ""
+            m = re.search(r"url\(['\"]?([^)'\"]+)['\"]?\)", style)
+            if m:
+                add_img(m.group(1))
 
-            if not src:
-                continue
+    # 2) 文本中的 Markdown 图片和裸图片 URL
+    text_all = soup.get_text("\n", strip=True)
+    for m in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", text_all):
+        add_img(m)
+    for m in IMG_URL_RE.findall(text_all):
+        add_img(m)
 
-            img_url = urljoin(base_url, src)
-            if img_url.startswith("http://"):
-                img_url = "https://" + img_url[len("http://"):]
+    # 3) 其他独立字段兜底
+    if extra_fields:
+        extra_urls = []
+        _collect_urls_from_value(extra_fields, extra_urls)
+        for u in extra_urls:
+            add_img(u)
 
-            parts.append(
-                f'<img src="{html.escape(img_url)}" '
-                f'referrerpolicy="no-referrer" loading="lazy" alt="">'
-            )
-
-    if not parts:
-        text = soup.get_text("\n", strip=True)
-        for line in text.splitlines():
+    # 4) 如果只剩纯文本，按行兜底
+    if not parts and text_all:
+        for line in text_all.splitlines():
             line = line.strip()
             if line:
                 parts.append(f"<p>{html.escape(line)}</p>")
@@ -284,6 +367,7 @@ def parse_jfdaily(article_id, page_no, date_str):
             pnos.append(z)
 
     data = None
+    used_url = ""
     for pno in pnos:
         url = (
             f"https://www.jfdaily.com/staticsg/data/journal/jfrb/{date_str}/"
@@ -292,6 +376,7 @@ def parse_jfdaily(article_id, page_no, date_str):
         try:
             data = fetch_json(url)
             if data:
+                used_url = url
                 break
         except Exception as e:
             print("解放日报详情请求失败:", url, e)
@@ -300,6 +385,8 @@ def parse_jfdaily(article_id, page_no, date_str):
         return {}
 
     art = data.get("article") or data.get("data") or data
+    if not isinstance(art, dict):
+        art = {"raw": art}
 
     raw_content = (
         art.get("content")
@@ -310,55 +397,27 @@ def parse_jfdaily(article_id, page_no, date_str):
         or ""
     )
 
-    if isinstance(raw_content, (dict, list)):
-        raw_content = json.dumps(raw_content, ensure_ascii=False)
-
     raw_str = str(raw_content or "").strip()
     if raw_str.startswith("{") or raw_str.startswith("["):
         try:
             obj = json.loads(raw_str)
             if isinstance(obj, dict):
-                raw_content = obj.get("content") or obj.get("html") or raw_str
+                raw_content = obj.get("content") or obj.get("html") or raw_content
         except Exception:
             pass
 
-    body = content_html_to_safe(raw_content)
+    # 把 article 里除正文外的其他可能图片字段都带上
+    extra = {k: v for k, v in art.items()
+             if k not in ("content", "contentHtml", "body", "text", "articleContent")}
 
-    # 如果 content 里确实没图，尝试从常见图片列表字段兜底
-    if "<img" not in body:
-        extra_imgs = (
-            art.get("images")
-            or art.get("imgList")
-            or art.get("pics")
-            or art.get("picList")
-            or []
-        )
-        if isinstance(extra_imgs, list):
-            for img in extra_imgs:
-                url_val = ""
-                if isinstance(img, str):
-                    url_val = img
-                elif isinstance(img, dict):
-                    url_val = (
-                        img.get("url") or img.get("src")
-                        or img.get("imgUrl") or img.get("picUrl") or ""
-                    )
-                if not url_val:
-                    continue
-                img_url = urljoin("https://www.jfdaily.com/", url_val)
-                if img_url.startswith("http://"):
-                    img_url = "https://" + img_url[len("http://"):]
-                body += (
-                    f'<img src="{html.escape(img_url)}" '
-                    f'referrerpolicy="no-referrer" loading="lazy" alt="">'
-                )
+    body = content_html_to_safe(raw_content, extra_fields=extra)
 
     title = clean_text(art.get("title")) or clean_text(art.get("introtitle"))
     subtitle = clean_text(art.get("subtitle"))
     author = clean_text(art.get("author"))
 
-    raw_imgs = len(BeautifulSoup(str(raw_content or ""), "html.parser").find_all("img"))
-    body_imgs = body.count("<img")
+    raw_soup = BeautifulSoup(str(raw_content or ""), "html.parser")
+    raw_imgs = len(raw_soup.find_all("img"))
 
     return {
         "title": title,
@@ -366,7 +425,10 @@ def parse_jfdaily(article_id, page_no, date_str):
         "author": author,
         "body": body,
         "raw_imgs": raw_imgs,
-        "body_imgs": body_imgs,
+        "body_imgs": body.count("<img"),
+        "art_keys": list(art.keys()),
+        "raw_snippet": str(raw_content or "")[:300],
+        "used_url": used_url,
     }
 
 def crawl_jfdaily(date_str):
@@ -435,6 +497,8 @@ def crawl_jfdaily(date_str):
             "_seq": task["seq"],
             "_raw_imgs": detail.get("raw_imgs", 0),
             "_body_imgs": detail.get("body_imgs", 0),
+            "_art_keys": detail.get("art_keys"),
+            "_raw_snippet": detail.get("raw_snippet"),
         }
 
     out = []
@@ -447,23 +511,25 @@ def crawl_jfdaily(date_str):
                 print(f"{paper} 正文解析失败:", e)
 
     out.sort(key=lambda x: x["_seq"])
-    for x in out:
-        x.pop("_seq", None)
 
+    img_cnt = sum(1 for x in out if (x.get("body") or "").count("<img") > 0)
     print(f"{paper} 最终条数:", len(out))
+    print(f"{paper} 有图篇数:", img_cnt)
     if out:
         print(f"{paper} 前5个标题:", [x["title"] for x in out[:5]])
-        print(f"{paper} 首篇正文长度:", len(out[0].get("body") or ""))
-        print(f"{paper} 首篇图片标签数:", out[0].get("_body_imgs"))
-        print(f"{paper} 首篇原文图片标签数:", out[0].get("_raw_imgs"))
-        print(f"{paper} 首篇 JSON keys:", out[0].get("_debug_keys"))
-        print(f"{paper} 首篇 raw_content_len:", out[0].get("_debug_len"))
+        # 找一篇正文最长或 raw_imgs>0 的做诊断
+        diag = max(out, key=lambda x: (x.get("_raw_imgs") or 0, len(x.get("body") or "")))
+        print(f"{paper} 诊断标题:", diag.get("title"))
+        print(f"{paper} 诊断 art_keys:", diag.get("_art_keys"))
+        print(f"{paper} 诊断 raw_imgs/body_imgs:", diag.get("_raw_imgs"), diag.get("_body_imgs"))
+        print(f"{paper} 诊断 raw_snippet:", (diag.get("_raw_snippet") or "")[:200])
 
     for x in out:
-        x.pop("_debug_keys", None)
-        x.pop("_debug_len", None)
+        x.pop("_seq", None)
         x.pop("_raw_imgs", None)
         x.pop("_body_imgs", None)
+        x.pop("_art_keys", None)
+        x.pop("_raw_snippet", None)
 
     return out
 
