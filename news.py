@@ -221,6 +221,15 @@ def clean_text(text):
 def content_html_to_safe(raw_html, base_url="https://www.jfdaily.com/"):
     if not raw_html:
         return ""
+    if isinstance(raw_html, (dict, list)):
+        raw_html = json.dumps(raw_html, ensure_ascii=False)
+    if not isinstance(raw_html, str):
+        raw_html = str(raw_html)
+
+    # 处理被转义成 &lt;img 的 HTML
+    if "&lt;" in raw_html and ("&lt;img" in raw_html or "&lt;p" in raw_html or "&lt;div" in raw_html):
+        raw_html = html.unescape(raw_html)
+
     soup = BeautifulSoup(raw_html, "html.parser")
     for t in soup(["script", "style", "noscript"]):
         t.decompose()
@@ -232,17 +241,38 @@ def content_html_to_safe(raw_html, base_url="https://www.jfdaily.com/"):
             if txt:
                 parts.append(f"<p>{html.escape(txt)}</p>")
         else:
-            src = (el.get("src") or el.get("data-src")
-                   or el.get("data-original") or "")
-            if not src or src.startswith("data:"):
+            # 按优先级找第一个非 data: 的图片地址
+            src = ""
+            for attr in (
+                "src", "data-src", "data-original", "data-url",
+                "data-lazy-src", "original", "data-echo",
+            ):
+                val = el.get(attr)
+                if isinstance(val, str):
+                    val = val.strip()
+                    if val and not val.startswith("data:"):
+                        src = val
+                        break
+
+            if not src:
                 continue
+
             img_url = urljoin(base_url, src)
             if img_url.startswith("http://"):
                 img_url = "https://" + img_url[len("http://"):]
+
             parts.append(
                 f'<img src="{html.escape(img_url)}" '
                 f'referrerpolicy="no-referrer" loading="lazy" alt="">'
             )
+
+    if not parts:
+        text = soup.get_text("\n", strip=True)
+        for line in text.splitlines():
+            line = line.strip()
+            if line:
+                parts.append(f"<p>{html.escape(line)}</p>")
+
     return "".join(parts)
 
 
@@ -293,22 +323,50 @@ def parse_jfdaily(article_id, page_no, date_str):
             pass
 
     body = content_html_to_safe(raw_content)
-    if not body and raw_content:
-        txt = clean_text(raw_content)
-        if txt:
-            body = f"<p>{html.escape(txt)}</p>"
+
+    # 如果 content 里确实没图，尝试从常见图片列表字段兜底
+    if "<img" not in body:
+        extra_imgs = (
+            art.get("images")
+            or art.get("imgList")
+            or art.get("pics")
+            or art.get("picList")
+            or []
+        )
+        if isinstance(extra_imgs, list):
+            for img in extra_imgs:
+                url_val = ""
+                if isinstance(img, str):
+                    url_val = img
+                elif isinstance(img, dict):
+                    url_val = (
+                        img.get("url") or img.get("src")
+                        or img.get("imgUrl") or img.get("picUrl") or ""
+                    )
+                if not url_val:
+                    continue
+                img_url = urljoin("https://www.jfdaily.com/", url_val)
+                if img_url.startswith("http://"):
+                    img_url = "https://" + img_url[len("http://"):]
+                body += (
+                    f'<img src="{html.escape(img_url)}" '
+                    f'referrerpolicy="no-referrer" loading="lazy" alt="">'
+                )
 
     title = clean_text(art.get("title")) or clean_text(art.get("introtitle"))
     subtitle = clean_text(art.get("subtitle"))
     author = clean_text(art.get("author"))
+
+    raw_imgs = len(BeautifulSoup(str(raw_content or ""), "html.parser").find_all("img"))
+    body_imgs = body.count("<img")
 
     return {
         "title": title,
         "subtitle": subtitle,
         "author": author,
         "body": body,
-        "raw_content_len": len(str(raw_content or "")),
-        "keys": list(art.keys()),
+        "raw_imgs": raw_imgs,
+        "body_imgs": body_imgs,
     }
 
 def crawl_jfdaily(date_str):
@@ -375,8 +433,8 @@ def crawl_jfdaily(date_str):
             "subtitle": subtitle,
             "page": task["page"],
             "_seq": task["seq"],
-            "_debug_keys": detail.get("keys"),
-            "_debug_len": detail.get("raw_content_len"),
+            "_raw_imgs": detail.get("raw_imgs", 0),
+            "_body_imgs": detail.get("body_imgs", 0),
         }
 
     out = []
@@ -396,12 +454,16 @@ def crawl_jfdaily(date_str):
     if out:
         print(f"{paper} 前5个标题:", [x["title"] for x in out[:5]])
         print(f"{paper} 首篇正文长度:", len(out[0].get("body") or ""))
+        print(f"{paper} 首篇图片标签数:", out[0].get("_body_imgs"))
+        print(f"{paper} 首篇原文图片标签数:", out[0].get("_raw_imgs"))
         print(f"{paper} 首篇 JSON keys:", out[0].get("_debug_keys"))
         print(f"{paper} 首篇 raw_content_len:", out[0].get("_debug_len"))
 
     for x in out:
         x.pop("_debug_keys", None)
         x.pop("_debug_len", None)
+        x.pop("_raw_imgs", None)
+        x.pop("_body_imgs", None)
 
     return out
 
