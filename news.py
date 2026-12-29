@@ -247,26 +247,74 @@ def content_html_to_safe(raw_html, base_url="https://www.jfdaily.com/"):
 
 
 def parse_jfdaily(article_id, page_no, date_str):
-    url = (
-        f"https://www.jfdaily.com/staticsg/data/journal/jfrb/{date_str}/"
-        f"{page_no}/article/{article_id}.json"
+    pnos = [str(page_no)]
+    if str(page_no).isdigit():
+        z = f"{int(page_no):02d}"
+        if z not in pnos:
+            pnos.append(z)
+
+    data = None
+    for pno in pnos:
+        url = (
+            f"https://www.jfdaily.com/staticsg/data/journal/jfrb/{date_str}/"
+            f"{pno}/article/{article_id}.json"
+        )
+        try:
+            data = fetch_json(url)
+            if data:
+                break
+        except Exception as e:
+            print("解放日报详情请求失败:", url, e)
+
+    if not data:
+        return {}
+
+    art = data.get("article") or data.get("data") or data
+
+    raw_content = (
+        art.get("content")
+        or art.get("contentHtml")
+        or art.get("body")
+        or art.get("text")
+        or art.get("articleContent")
+        or ""
     )
-    data = fetch_json(url) or {}
-    art = data.get("article") or {}
+
+    if isinstance(raw_content, (dict, list)):
+        raw_content = json.dumps(raw_content, ensure_ascii=False)
+
+    raw_str = str(raw_content or "").strip()
+    if raw_str.startswith("{") or raw_str.startswith("["):
+        try:
+            obj = json.loads(raw_str)
+            if isinstance(obj, dict):
+                raw_content = obj.get("content") or obj.get("html") or raw_str
+        except Exception:
+            pass
+
+    body = content_html_to_safe(raw_content)
+    if not body and raw_content:
+        txt = clean_text(raw_content)
+        if txt:
+            body = f"<p>{html.escape(txt)}</p>"
+
     title = clean_text(art.get("title")) or clean_text(art.get("introtitle"))
     subtitle = clean_text(art.get("subtitle"))
     author = clean_text(art.get("author"))
-    body = content_html_to_safe(art.get("content"))
+
     return {
         "title": title,
         "subtitle": subtitle,
         "author": author,
         "body": body,
+        "raw_content_len": len(str(raw_content or "")),
+        "keys": list(art.keys()),
     }
 
 def crawl_jfdaily(date_str):
     paper = "解放日报"
     navi_url = f"https://www.jfdaily.com/staticsg/data/journal/jfrb/{date_str}/navi.json"
+
     try:
         navi = fetch_json(navi_url)
     except Exception as e:
@@ -274,7 +322,7 @@ def crawl_jfdaily(date_str):
         return []
 
     if not navi or not navi.get("pages"):
-        print(f"{paper} {date_str} 版面目录为空（可能尚未出版）")
+        print(f"{paper} {date_str} 版面目录为空")
         return []
 
     tasks = []
@@ -307,6 +355,7 @@ def crawl_jfdaily(date_str):
 
     def work(task):
         detail = parse_jfdaily(task["id"], task["pno"], date_str)
+
         title = detail.get("title") or task["list_title"]
         subtitle = detail.get("subtitle") or ""
         author = detail.get("author") or task["list_author"]
@@ -326,6 +375,8 @@ def crawl_jfdaily(date_str):
             "subtitle": subtitle,
             "page": task["page"],
             "_seq": task["seq"],
+            "_debug_keys": detail.get("keys"),
+            "_debug_len": detail.get("raw_content_len"),
         }
 
     out = []
@@ -344,6 +395,14 @@ def crawl_jfdaily(date_str):
     print(f"{paper} 最终条数:", len(out))
     if out:
         print(f"{paper} 前5个标题:", [x["title"] for x in out[:5]])
+        print(f"{paper} 首篇正文长度:", len(out[0].get("body") or ""))
+        print(f"{paper} 首篇 JSON keys:", out[0].get("_debug_keys"))
+        print(f"{paper} 首篇 raw_content_len:", out[0].get("_debug_len"))
+
+    for x in out:
+        x.pop("_debug_keys", None)
+        x.pop("_debug_len", None)
+
     return out
 
 FEEDS = {
@@ -382,8 +441,7 @@ def build_html(items, date_str):
             meta_html = (
                 f'<div class="meta">{" · ".join(meta)}</div>' if meta else ""
             )
-
-            body = it.get("body") or ""
+            body = it.get("body") or it.get("正文") or it.get("content") or ""
             if not body:
                 sub = it.get("subtitle") or ""
                 body = f'<p>{html.escape(sub) if sub else "（暂无正文，可点原文查看）"}</p>'
