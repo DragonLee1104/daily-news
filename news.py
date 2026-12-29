@@ -2,13 +2,19 @@ import os
 import re
 import html
 import json
+import time
+import shutil
 import smtplib
 import sys
-import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from urllib.parse import urljoin
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import requests
+from bs4 import BeautifulSoup
+import feedparser
 
 import requests
 from bs4 import BeautifulSoup
@@ -562,7 +568,24 @@ def crawl_rss():
             print(source, "失败:", e)
     return out
 
-def build_html(items, date_str):
+def build_html(items, date_str, is_archive=False):
+    if is_archive:
+        nav_links = (
+            '<div class="topnav">'
+            '<a href="../index.html">← 今日新闻</a>'
+            '<span class="sep">·</span>'
+            '<a href="../archive.html">历史归档</a>'
+            '</div>'
+        )
+    else:
+        nav_links = (
+            '<div class="topnav">'
+            '<span class="today">今日</span>'
+            '<span class="sep">·</span>'
+            '<a href="./archive.html">历史归档 →</a>'
+            '</div>'
+        )
+
     cards = []
     for it in items:
         src = html.escape(it["source"])
@@ -571,12 +594,13 @@ def build_html(items, date_str):
         if it["source"] in ("人民日报", "解放日报"):
             meta = []
             if it.get("author"):
-                meta.append(html.escape(it["author"]))
+                meta.append(html.escape(str(it["author"])))
             if it.get("page"):
                 meta.append(html.escape(str(it["page"])))
             meta_html = (
                 f'<div class="meta">{" · ".join(meta)}</div>' if meta else ""
             )
+
             body = it.get("body") or it.get("正文") or ""
             if not body:
                 body = "<p>（暂未抓到正文，可稍后重试）</p>"
@@ -610,6 +634,11 @@ def build_html(items, date_str):
 <style>
   body {{ font-family: -apple-system, sans-serif; margin: 0;
           padding: 16px; background: #f5f5f5; color: #222; }}
+  .topnav {{ display: flex; align-items: center; gap: 8px;
+             margin-bottom: 10px; font-size: 0.9em; color: #666; }}
+  .topnav a {{ color: #1a5fb4; text-decoration: none; font-weight: 500; }}
+  .topnav .sep {{ color: #ccc; }}
+  .topnav .today {{ color: #888; }}
   h1 {{ font-size: 1.3em; }}
   ul {{ list-style: none; padding: 0; margin: 0; }}
   li {{ background: #fff; margin: 10px 0; padding: 14px;
@@ -639,10 +668,50 @@ def build_html(items, date_str):
 </style>
 </head>
 <body>
+{nav_links}
 <h1>{date_str} 新闻汇总（{len(items)} 条）</h1>
 <ul>{"".join(cards)}</ul>
 </body>
 </html>"""
+
+
+def build_archive_html(date_list):
+    if date_list:
+        rows = []
+        for d in date_list:
+            rows.append(
+                f'<li><a href="./archive/{html.escape(d)}.html">'
+                f'{html.escape(d)}</a></li>'
+            )
+        content = f'<ul>{"".join(rows)}</ul>'
+    else:
+        content = '<p style="color:#888;">暂无归档</p>'
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>新闻归档</title>
+<style>
+  body {{ font-family: -apple-system, sans-serif; margin: 0;
+          padding: 16px; background: #f5f5f5; color: #222; }}
+  .topnav {{ margin-bottom: 12px; font-size: 0.9em; }}
+  .topnav a {{ color: #1a5fb4; text-decoration: none; font-weight: 500; }}
+  h1 {{ font-size: 1.3em; }}
+  ul {{ list-style: none; padding: 0; margin: 0; }}
+  li {{ background: #fff; margin: 10px 0; padding: 14px;
+        border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }}
+  li a {{ color: #1a5fb4; text-decoration: none; font-weight: 600; }}
+</style>
+</head>
+<body>
+<div class="topnav"><a href="./index.html">← 今日新闻</a></div>
+<h1>历史归档（{len(date_list)} 天）</h1>
+{content}
+</body>
+</html>"""
+
 
 def send_email(body_html, subject):
     host = os.environ.get("SMTP_HOST")
@@ -666,19 +735,54 @@ def send_email(body_html, subject):
 
 def main():
     date_str = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+
     items = []
     items += crawl_rmrb(date_str)
     items += crawl_jfdaily(date_str)
     items += crawl_rss()
+
     if not items:
         print("没有抓到内容")
         sys.exit(1)
-    page = build_html(items, date_str)
-    out = Path("dist")
-    out.mkdir(exist_ok=True)
-    (out / "index.html").write_text(page, encoding="utf-8")
-    send_email(page, f"{date_str} 新闻汇总（{len(items)} 条）")
-    print(f"完成，共 {len(items)} 条")
+
+    repo_archive = Path("archive")
+    repo_archive.mkdir(exist_ok=True)
+
+    dist = Path("dist")
+    if dist.exists():
+        shutil.rmtree(dist)
+    dist.mkdir(parents=True, exist_ok=True)
+
+    dist_archive = dist / "archive"
+    dist_archive.mkdir(parents=True, exist_ok=True)
+
+    # 1. 复制仓库里已有的历史归档到 dist/archive
+    for p in repo_archive.glob("*.html"):
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}\.html", p.name):
+            (dist_archive / p.name).write_bytes(p.read_bytes())
+
+    # 2. 生成今天的归档页（带历史导航）
+    archived_html = build_html(items, date_str, is_archive=True)
+    (repo_archive / f"{date_str}.html").write_text(archived_html, encoding="utf-8")
+    (dist_archive / f"{date_str}.html").write_text(archived_html, encoding="utf-8")
+
+    # 3. 生成今日首页
+    latest_html = build_html(items, date_str, is_archive=False)
+    (dist / "index.html").write_text(latest_html, encoding="utf-8")
+
+    # 4. 生成归档目录页
+    date_files = sorted(
+        [p.stem for p in dist_archive.glob("*.html")
+         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.stem)],
+        reverse=True,
+    )
+    archive_html = build_archive_html(date_files)
+    (dist / "archive.html").write_text(archive_html, encoding="utf-8")
+
+    # 5. 可选邮件
+    send_email(latest_html, f"{date_str} 新闻汇总（{len(items)} 条）")
+
+    print(f"完成，共 {len(items)} 条，归档 {len(date_files)} 天")
 
 if __name__ == "__main__":
     main()
