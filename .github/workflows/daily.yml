@@ -2,8 +2,14 @@ name: Daily News
 
 on:
   schedule:
-    - cron: '0 0 * * *'   # UTC 00:00 = 北京时间 08:00
+    - cron: '15 1 * * *'   # 北京时间 09:15
+    - cron: '30 2 * * *'   # 北京时间 10:30
+    - cron: '45 3 * * *'   # 北京时间 11:45
   workflow_dispatch:
+
+concurrency:
+  group: daily-news
+  cancel-in-progress: false
 
 permissions:
   contents: write
